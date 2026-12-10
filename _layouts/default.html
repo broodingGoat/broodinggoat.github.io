@@ -85,6 +85,9 @@
   footer { margin-top:48px; color:var(--muted); font-size:.9rem; border-top:1px solid var(--line); padding-top:16px; }
   .cursor { display:inline-block; width:9px; height:17px; background:var(--accent); vertical-align:text-bottom; animation:blink 1.1s steps(1) infinite; }
   @keyframes blink { 50% { opacity:0; } }
+  #term { margin-top:12px; cursor:text; white-space:pre-wrap; word-break:break-word; }
+  #term .out { color:var(--muted); }
+  #term-input { background:none; border:none; outline:none; color:var(--ink); font:inherit; width:65%; caret-color:var(--accent); }
 </style>
 </head>
 <body>
@@ -109,7 +112,10 @@
 
 <footer>
   <p>© 2026 Sushaant Mujoo · San Carlos, CA</p>
-  <p><span class="prompt">sushaant@home:~$</span> <span class="cursor"></span></p>
+  <div id="term" aria-label="Interactive terminal. Type help for commands.">
+    <div id="term-log"></div>
+    <div><span class="prompt">sushaant@home:~$</span> <span id="term-auto"></span><span class="cursor" id="term-cursor"></span><input id="term-input" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Terminal command input" hidden></div>
+  </div>
 </footer>
 
 </div>
@@ -119,6 +125,209 @@
   var l = document.getElementById("email");
   l.href = "mailto:" + e;
   l.textContent = "[" + e + "]";
+})();
+</script>
+<script>
+(function () {
+  var log = document.getElementById('term-log');
+  var auto = document.getElementById('term-auto');
+  var cursor = document.getElementById('term-cursor');
+  var input = document.getElementById('term-input');
+  var term = document.getElementById('term');
+  var history = [], hIdx = -1, interacted = false, fallbacks = 0;
+
+  /* Site search index, generated from Jekyll sections at build time. */
+  var INDEX = [{% for s in site.sections %}
+    { title: {{ s.slug | jsonify }}, tags: '', text: {{ s.content | strip_html | normalize_whitespace | jsonify }} },{% endfor %}
+    { title: 'resume', tags: 'resume cv hire hiring job experience pdf', text: 'resume.pdf (web version, contact details removed) — type resume to open it.' },
+    { title: 'contact', tags: 'contact email reach linkedin connect talk', text: 'Best reached on LinkedIn — especially if it is about meditation or mindfulness.' }
+  ];
+  var STOP = { what:1, does:1, do:1, is:1, are:1, the:1, a:1, an:1, of:1, to:1, in:1,
+               on:1, for:1, and:1, or:1, sushaant:1, mujoo:1, he:1, his:1, him:1,
+               tell:1, me:1, about:1, who:1, where:1, when:1, how:1, why:1 };
+
+  function askSite(q) {
+    var words = q.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/)
+      .filter(function (w) { return w && !STOP[w]; });
+    var best = null, bestScore = 0;
+    INDEX.forEach(function (e) {
+      var hay = (e.title + ' ' + e.tags + ' ' + e.text).toLowerCase(), s = 0;
+      words.forEach(function (w) { if (hay.indexOf(w) !== -1) s++; });
+      if (s > bestScore) { bestScore = s; best = e; }
+    });
+    return bestScore > 0 ? best : null;
+  }
+
+  function snippet(entry, q) {
+    var words = q.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/)
+      .filter(function (w) { return w && !STOP[w]; });
+    var lower = entry.text.toLowerCase(), at = -1;
+    words.forEach(function (w) { var i = lower.indexOf(w); if (i !== -1 && (at === -1 || i < at)) at = i; });
+    if (at === -1) return entry.text.slice(0, 280);
+    var start = Math.max(0, entry.text.lastIndexOf('. ', at) + 2);
+    return entry.text.slice(start, start + 320).trim();
+  }
+
+  var COMMANDS = {
+    'help': 'commands: about · now · writing · resume · contact · whoami · ls · clear\n  ask <question>   search this site (e.g. ask what does he do at Meta?)\n  google <query>   search the web (opens a new tab)\n  meditate [min]   meditation timer with a gong (e.g. meditate 10, meditate 30s)',
+    'about': '20+ years in tech, 10 as a manager: infrastructure, analytics, and since 2018 privacy & security at Meta.',
+    'now': 'Leading privacy infrastructure at Meta. Thinking about agentic safeguards, physical data, and making time to digitally detox.',
+    'writing': 'Writing on LinkedIn and Medium — tech and society, politics, career, mindfulness, life. Ask me about a topic.',
+    'resume': 'Opening resume.pdf …',
+    'contact': 'Best reached on LinkedIn: linkedin.com/in/sushaantmujoo',
+    'whoami': 'sushaant — builder of teams, keeper of simple operating models, Kashmiri-food cook.',
+    'sudo hire-me': 'Permission granted.',
+    'exit': 'There is no exit. Only more writing.',
+    'vim': 'You are now in vim. Good luck. (:q! is the only way out)',
+    ':q!': 'Escaped. Few make it.',
+    'ls': 'about.txt  now.txt  resume.pdf  writing/  beyond-work/'
+  };
+  var FALLBACK = [
+    'No match on sushaantmujoo.com for that. This terminal only answers from this site — try \'ask <question>\', \'google <query>\', or \'help\'.',
+    'command not found — but points for honesty. Try \'help\', or ask me something about Sushaant.',
+    'The site is silent on that. \'google <query>\' will take you to the wider internet.'
+  ];
+
+  function print(text, cls) {
+    var d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = text;
+    log.appendChild(d);
+    return d;
+  }
+
+  /* ---- Gong: synthesized with WebAudio, no audio file needed ---- */
+  var audioCtx = null;
+  function gong() {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      var t = audioCtx.currentTime;
+      var master = audioCtx.createGain();
+      master.gain.setValueAtTime(0.0001, t);
+      master.gain.exponentialRampToValueAtTime(0.5, t + 0.02);
+      master.gain.exponentialRampToValueAtTime(0.0001, t + 6);
+      master.connect(audioCtx.destination);
+      [98, 147, 196, 261.6, 392].forEach(function (f, i) {  // inharmonic partials
+        var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'sine';
+        o.frequency.value = f * (1 + (Math.random() - 0.5) * 0.004);
+        g.gain.value = 1 / (i + 1.5);
+        o.connect(g); g.connect(master);
+        o.start(t); o.stop(t + 6.5);
+      });
+    } catch (e) { /* audio unavailable: timer still runs */ }
+  }
+
+  /* ---- Meditation timer ---- */
+  var medTimer = null;
+  function stopMeditation(announce) {
+    if (!medTimer) return false;
+    clearInterval(medTimer.iv);
+    medTimer.line.textContent = announce;
+    medTimer = null;
+    return true;
+  }
+  function meditate(arg) {
+    if (medTimer) { print('already meditating — Ctrl+C or \'stop\' to end early', 'out'); return; }
+    var secs = 5 * 60, m = (arg || '').match(/^(\d+(?:\.\d+)?)\s*(s|sec|m|min)?$/);
+    if (m) secs = Math.round(parseFloat(m[1]) * (m[2] && m[2][0] === 's' ? 1 : 60));
+    if (secs < 5 || secs > 4 * 3600) { print('try meditate 10  (minutes)  or  meditate 30s', 'out'); return; }
+    gong();
+    var end = Date.now() + secs * 1000;
+    var line = print('', 'out');
+    function tick() {
+      var left = Math.max(0, Math.round((end - Date.now()) / 1000));
+      var mm = Math.floor(left / 60), ss = ('0' + (left % 60)).slice(-2);
+      line.textContent = '🧘 meditating … ' + mm + ':' + ss + '  (breathe in … breathe out …)';
+      if (left <= 0) {
+        stopMeditation('🧘 done. Carry the quiet with you.');
+        gong();
+      }
+    }
+    medTimer = { iv: setInterval(tick, 250), line: line };
+    tick();
+  }
+
+  function run(raw) {
+    var trimmed = raw.trim(), cmd = trimmed.toLowerCase();
+    print('$ ' + raw);
+    if (!cmd) return;
+    if (cmd === 'clear') { log.innerHTML = ''; return; }
+    if (cmd === 'stop') { if (!stopMeditation('🧘 stopped early. The cushion will wait.')) print('nothing to stop', 'out'); return; }
+    var med = cmd.match(/^(?:meditate|meditation|timer)\s*(.*)$/);
+    if (med) { meditate(med[1]); return; }
+    var g = trimmed.match(/^google\s+(.+)$/i);
+    if (g) {
+      print('Searching Google for "' + g[1] + '" …', 'out');
+      window.open('https://www.google.com/search?q=' + encodeURIComponent(g[1]), '_blank');
+      return;
+    }
+    var ask = trimmed.match(/^(?:ask|search)\s+(.+)$/i);
+    var question = ask ? ask[1] : (COMMANDS[cmd] ? null : trimmed);
+    if (question) {
+      var hit = askSite(question);
+      if (hit) print('[' + hit.title + '] ' + snippet(hit, question), 'out');
+      else print(FALLBACK[fallbacks++ % FALLBACK.length], 'out');
+      return;
+    }
+    print(COMMANDS[cmd], 'out');
+    if (cmd === 'resume') window.open('/resume.pdf', '_blank');
+  }
+
+  /* ---- Auto-typing attract loop, until first interaction ---- */
+  var demos = ['whoami', 'ask what does he do at Meta?', 'meditate 10', 'help'];
+  var di = 0, timer = null;
+  function typeDemo() {
+    if (interacted) return;
+    var word = demos[di % demos.length], i = 0;
+    (function step() {
+      if (interacted) return;
+      auto.textContent = word.slice(0, i);
+      if (i++ <= word.length) { timer = setTimeout(step, 80); }
+      else timer = setTimeout(function () { auto.textContent = ''; di++; typeDemo(); }, 1600);
+    })();
+  }
+  typeDemo();
+
+  function takeOver() {
+    if (interacted) { input.focus(); return; }
+    interacted = true;
+    clearTimeout(timer);
+    auto.textContent = '';
+    cursor.hidden = true;
+    input.hidden = false;
+    print('type \'help\' to see what this prompt can do', 'out');
+    input.focus();
+  }
+  term.addEventListener('click', takeOver);
+
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      var v = input.value; input.value = '';
+      if (v.trim()) { history.unshift(v); hIdx = -1; }
+      run(v);
+    } else if (e.key === 'c' && e.ctrlKey) {
+      e.preventDefault();
+      if (stopMeditation('🧘 stopped. ^C — even meditators get interrupted.')) print('$ ^C');
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (hIdx < history.length - 1) input.value = history[++hIdx] || '';
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      input.value = hIdx > 0 ? history[--hIdx] : (hIdx = -1, '');
+    }
+  });
+
+  /* Idle 30s after interacting: breathing line (not during meditation). */
+  var idle;
+  function armIdle() {
+    clearTimeout(idle);
+    idle = setTimeout(function () {
+      if (!medTimer) print('breathe in … breathe out …', 'out');
+    }, 30000);
+  }
+  input.addEventListener('input', armIdle);
 })();
 </script>
 </body>
