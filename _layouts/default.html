@@ -347,7 +347,9 @@
     setTimeout(function () { row.scrollIntoView({ block: 'center' }); }, 50);
   }
   window.addEventListener('hashchange', openAnchor);
+  window.addEventListener('load', openAnchor);
   openAnchor();
+  setTimeout(openAnchor, 300);
 })();
 </script>
 </body>
